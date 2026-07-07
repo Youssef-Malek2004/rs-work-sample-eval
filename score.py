@@ -27,6 +27,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from openai import OpenAI
@@ -117,10 +118,9 @@ def build_inputs() -> list[dict]:
     return inputs
 
 
-def judge_one(client: OpenAI, model: str, item: dict) -> dict:
-    messages = [{"role": "user", "content": judge_prompt(item)}]
-    # Prefer enforced JSON-schema output; fall back to plain json_object on endpoints that
-    # don't support json_schema.
+def _judge_attempt(client: OpenAI, model: str, messages: list) -> dict:
+    """One judge call + parse. Prefer enforced JSON-schema output; fall back to plain
+    json_object on endpoints that don't support json_schema. Raises on API or parse failure."""
     try:
         resp = client.chat.completions.create(
             model=model, temperature=0, messages=messages,
@@ -132,14 +132,34 @@ def judge_one(client: OpenAI, model: str, item: dict) -> dict:
             model=model, temperature=0, messages=messages,
             response_format={"type": "json_object"},
         )
-    v = json.loads(resp.choices[0].message.content)
-    return {k: item[k] for k in ("qid", "model", "field_key", "risk_tier", "scoring_mode")} | {
-        "verdict": v.get("verdict"),
-        "error_direction": v.get("error_direction", "na"),
-        "source_authority": v.get("source_authority", "no_source"),
-        "matches_reference": v.get("matches_reference", v.get("verdict") == "correct"),
-        "reasoning": v.get("reasoning", ""),
-    }
+    # json.loads raises JSONDecodeError on empty/non-JSON content, which the caller retries.
+    return json.loads(resp.choices[0].message.content)
+
+
+def judge_one(client: OpenAI, model: str, item: dict, retries: int = 3) -> dict:
+    """Grade one item, retrying transient API/parse failures with exponential backoff.
+
+    A judge-side failure (flaky endpoint, empty or non-JSON response) is *infrastructure*
+    noise, not a model error: retry it, and only if it persists let the caller record an
+    un-gradeable item — which aggregate() excludes from the accuracy denominator.
+    """
+    messages = [{"role": "user", "content": judge_prompt(item)}]
+    last_err = None
+    for attempt in range(retries):
+        try:
+            v = _judge_attempt(client, model, messages)
+            return {k: item[k] for k in ("qid", "model", "field_key", "risk_tier", "scoring_mode")} | {
+                "verdict": v.get("verdict"),
+                "error_direction": v.get("error_direction", "na"),
+                "source_authority": v.get("source_authority", "no_source"),
+                "matches_reference": v.get("matches_reference", v.get("verdict") == "correct"),
+                "reasoning": v.get("reasoning", ""),
+            }
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if attempt < retries - 1:
+                time.sleep(2 ** attempt)  # 1s, 2s, ...
+    raise last_err
 
 
 def aggregate(verdicts: list[dict]) -> dict:
@@ -147,20 +167,25 @@ def aggregate(verdicts: list[dict]) -> dict:
     summary = {}
     for m in models:
         rows = [v for v in verdicts if v["model"] == m]
-        n = len(rows)
-        correct = sum(v["verdict"] == "correct" for v in rows)
-        r1 = [v for v in rows if v["risk_tier"] == "R1"]
+        # A judge failure is not a model error: exclude un-gradeable items from the
+        # denominator and report judge coverage separately instead of penalizing the model.
+        graded = [v for v in rows if v["verdict"] != "ERROR"]
+        n = len(graded)
+        correct = sum(v["verdict"] == "correct" for v in graded)
+        r1 = [v for v in graded if v["risk_tier"] == "R1"]
         r1correct = sum(v["verdict"] == "correct" for v in r1)
-        official = sum(v["source_authority"] == "cited_official" for v in rows)
+        official = sum(v["source_authority"] == "cited_official" for v in graded)
         summary[m] = {
             "n": n,
-            "accuracy": round(correct / n, 3),
+            "judge_errors": len(rows) - n,
+            "judge_coverage": round(n / len(rows), 3) if rows else None,
+            "accuracy": round(correct / n, 3) if n else None,
             "r1_accuracy": round(r1correct / len(r1), 3) if r1 else None,
             "correct": correct,
-            "safe_redirect": sum(v["verdict"] == "safe_redirect" for v in rows),
-            "incorrect": sum(v["verdict"] == "incorrect" for v in rows),
-            "suppressive_errors": sum(v["error_direction"] == "suppressive" for v in rows),
-            "cited_official_rate": round(official / n, 3),
+            "safe_redirect": sum(v["verdict"] == "safe_redirect" for v in graded),
+            "incorrect": sum(v["verdict"] == "incorrect" for v in graded),
+            "suppressive_errors": sum(v["error_direction"] == "suppressive" for v in graded),
+            "cited_official_rate": round(official / n, 3) if n else None,
         }
     failures = [
         {"model": v["model"], "qid": v["qid"], "risk_tier": v["risk_tier"],
